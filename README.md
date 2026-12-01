@@ -24,7 +24,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ```toml
 [dependencies]
-cloudscraper-rs = "0.2"
+cloudscraper-rs = "0.3"
 tokio = { version = "1.0", features = ["full"] }
 ```
 
@@ -43,7 +43,7 @@ one.
 
 ```toml
 [dependencies]
-cloudscraper-rs = { version = "0.2", features = ["browser"] }
+cloudscraper-rs = { version = "0.3", features = ["browser"] }
 ```
 
 ## Configuration
@@ -99,6 +99,20 @@ Cloudflare's browser VM, which the in-process JS interpreter cannot do. With the
 the same proxy and User-Agent, harvests `cf_clearance` into the shared jar, and
 retries the original request.
 
+Cloudflare often binds `cf_clearance` to the client's TLS fingerprint, which
+`reqwest` cannot imitate, so the retry may be challenged again. In that case a
+`GET` returns the page the browser already rendered instead of failing; check
+`response.is_browser_rendered()` to tell the two apart. A rendered response
+always reports status `200` with only a `content-type` header, since the browser
+does not expose the origin's real status or headers. Other methods (e.g. `POST`)
+cannot be replayed through the browser and return
+`CloudScraperError::BrowserClearanceRejected`. The browser is launched at most
+once per request.
+
+If the browser itself cannot clear the challenge (some sites detect headless
+Chrome), the error is `CloudScraperError::BrowserFallback` with the cause, such as
+a timeout.
+
 ```rust
 // Requires `features = ["browser"]` and a Chrome/Chromium binary.
 let scraper = CloudScraper::builder()
@@ -128,7 +142,7 @@ detect and handle it explicitly.
 - ✅ Cloudflare Turnstile
 - ✅ Access Denied / Bot Management mitigations
 - ✅ Rate limiting guidance
-- ✅ Managed interactive challenge (`orchestrate/chl_page`) — detection built in; solving via the `browser` feature
+- ✅ Managed interactive challenge (`orchestrate/chl_page`) — detection built in; solving via the `browser` feature (GET falls back to the browser-rendered page; some sites still block headless Chrome)
 - ⚠️ Real TLS/JA3 impersonation (planned; `reqwest`/`native-tls` cannot yet emit custom fingerprints)
 
 ## Architecture
