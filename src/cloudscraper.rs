@@ -30,7 +30,10 @@ use crate::challenges::solvers::{
     MitigationPlan, TlsProfileManager,
     access_denied::AccessDeniedHandler,
     bot_management::BotManagementHandler,
-    browser::{BrowserChallengeSolver, BrowserSolveRequest},
+    browser::{
+        BrowserChallengeSolver, BrowserSolveError, BrowserSolveOutcome, BrowserSolveRequest,
+        still_challenged,
+    },
     javascript_v1::JavascriptV1Solver,
     javascript_v2::JavascriptV2Solver,
     managed_v3::ManagedV3Solver,
@@ -87,6 +90,20 @@ pub enum CloudScraperError {
     Mitigation(Box<MitigationPlan>),
     #[error("challenge handling aborted: {0}")]
     Aborted(String),
+    /// The headless-browser fallback ran but could not clear the challenge
+    /// (launch failure, navigation error, timeout…).
+    #[error("browser fallback failed: {0}")]
+    BrowserFallback(#[from] BrowserSolveError),
+    /// The browser cleared the challenge, but the HTTP client was challenged
+    /// again when replaying the request with the harvested `cf_clearance`.
+    /// Cloudflare usually binds clearance to the TLS fingerprint, which
+    /// `reqwest` cannot imitate. GET requests fall back to the page the browser
+    /// rendered; other methods surface this error.
+    #[error(
+        "browser cleared the challenge for {0}, but the HTTP client was challenged again \
+         (likely a TLS fingerprint mismatch); only GET requests can use the browser-rendered page"
+    )]
+    BrowserClearanceRejected(Url),
 }
 
 /// Read-only HTTP response returned by the scraper.
@@ -96,6 +113,7 @@ pub struct ScraperResponse {
     headers: HeaderMap,
     body: Bytes,
     url: Url,
+    browser_rendered: bool,
 }
 
 impl ScraperResponse {
@@ -105,7 +123,39 @@ impl ScraperResponse {
             headers,
             body,
             url,
+            browser_rendered: false,
         }
+    }
+
+    /// Build a response from the page the headless browser rendered after
+    /// clearing an interactive challenge. The browser does not expose the
+    /// origin's status or headers, so this reports `200` with an HTML
+    /// content type.
+    fn from_browser(outcome: BrowserSolveOutcome) -> Self {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static("content-type"),
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        Self {
+            status: 200,
+            headers,
+            body: Bytes::from(outcome.html),
+            url: outcome.final_url,
+            browser_rendered: true,
+        }
+    }
+
+    /// Whether this body is the DOM rendered by the headless-browser fallback
+    /// rather than a direct HTTP response.
+    ///
+    /// When `true`, [`status`](Self::status) is always `200` and
+    /// [`headers`](Self::headers) only carries a `content-type`, because the
+    /// browser does not expose the origin's real status line or headers. The
+    /// body is the serialized DOM after scripts ran, which can differ from the
+    /// raw HTML the server sent.
+    pub fn is_browser_rendered(&self) -> bool {
+        self.browser_rendered
     }
 
     /// HTTP status code as returned by Cloudflare/target origin.
@@ -564,6 +614,9 @@ impl CloudScraper {
     ) -> CloudScraperResult<ScraperResponse> {
         let mut forced_proxy: Option<String> = None;
         let mut attempt = 0usize;
+        // Set once the browser fallback has cleared an interactive challenge for
+        // this request, so it is never launched twice for the same request.
+        let mut browser_outcome: Option<BrowserSolveOutcome> = None;
 
         loop {
             attempt += 1;
@@ -749,38 +802,63 @@ impl CloudScraper {
                         .await;
 
                     // Interactive challenges (orchestrate/chl_page) can't be solved
-                    // in-process. If a browser fallback is configured, drive it to
-                    // obtain cf_clearance, then retry the original request.
+                    // in-process. If a browser fallback is configured, drive it once
+                    // to obtain cf_clearance and retry the original request. If the
+                    // HTTP client is challenged again (clearance is usually bound to
+                    // the TLS fingerprint), serve the page the browser rendered.
                     if let Some(solver) = self.browser_solver.clone()
                         && matches!(
                             reason,
                             UnsupportedReason::MissingDependency("browser_fallback")
                         )
-                        && attempt < self.config.max_challenge_attempts
                     {
-                        match self
-                            .run_browser_fallback(
-                                solver.as_ref(),
-                                &url,
-                                &headers_http,
-                                proxy.as_deref(),
-                            )
-                            .await
-                        {
-                            Ok(()) => {
-                                self.events.dispatch(ScraperEvent::Retry(RetryEvent {
-                                    domain: detection.url.clone(),
-                                    attempt: (attempt + 1) as u32,
-                                    reason: "browser_fallback".into(),
-                                    scheduled_after: Duration::default(),
+                        let Some(outcome) = browser_outcome.take() else {
+                            match self
+                                .run_browser_fallback(
+                                    solver.as_ref(),
+                                    &url,
+                                    &headers_http,
+                                    proxy.as_deref(),
+                                )
+                                .await
+                            {
+                                Ok(outcome) => {
+                                    browser_outcome = Some(outcome);
+                                    self.events.dispatch(ScraperEvent::Retry(RetryEvent {
+                                        domain: detection.url.clone(),
+                                        attempt: (attempt + 1) as u32,
+                                        reason: "browser_fallback".into(),
+                                        scheduled_after: Duration::default(),
+                                        timestamp: chrono::Utc::now(),
+                                    }));
+                                    continue;
+                                }
+                                Err(err) => {
+                                    self.dispatch_challenge_failure(detection, err.to_string());
+                                    return Err(err);
+                                }
+                            }
+                        };
+
+                        if method == Method::GET && !still_challenged(&outcome.html) {
+                            log::info!(
+                                "HTTP client re-challenged after browser clearance for {url}; \
+                                 returning the browser-rendered page"
+                            );
+                            self.events
+                                .dispatch(ScraperEvent::Challenge(ChallengeEvent {
+                                    domain: detection.url,
+                                    challenge_type: detection.pattern_name,
+                                    success: true,
+                                    metadata: vec![("source".into(), "browser".into())],
                                     timestamp: chrono::Utc::now(),
                                 }));
-                                continue;
-                            }
-                            Err(err) => {
-                                log::warn!("browser fallback failed for {}: {err}", detection.url);
-                            }
+                            return Ok(ScraperResponse::from_browser(outcome));
                         }
+
+                        let err = CloudScraperError::BrowserClearanceRejected(url.clone());
+                        self.dispatch_challenge_failure(detection, err.to_string());
+                        return Err(err);
                     }
 
                     self.events
@@ -808,16 +886,28 @@ impl CloudScraper {
         }
     }
 
+    fn dispatch_challenge_failure(&self, detection: ChallengeDetection, reason: String) {
+        self.events
+            .dispatch(ScraperEvent::Challenge(ChallengeEvent {
+                domain: detection.url,
+                challenge_type: detection.pattern_name,
+                success: false,
+                metadata: vec![("reason".into(), reason)],
+                timestamp: chrono::Utc::now(),
+            }));
+    }
+
     /// Drive the configured browser fallback to clear an interactive challenge
     /// and inject the harvested cookies (notably `cf_clearance`) into the shared
-    /// jar so the retried request carries them.
+    /// jar so the retried request carries them. Returns the solve outcome so the
+    /// caller can fall back to the rendered page.
     async fn run_browser_fallback(
         &self,
         solver: &dyn BrowserChallengeSolver,
         url: &Url,
         headers: &HeaderMap,
         proxy: Option<&str>,
-    ) -> CloudScraperResult<()> {
+    ) -> CloudScraperResult<BrowserSolveOutcome> {
         let user_agent = headers
             .get(HeaderName::from_static("user-agent"))
             .and_then(|value| value.to_str().ok())
@@ -827,10 +917,7 @@ impl CloudScraper {
             .with_user_agent(user_agent.as_deref())
             .with_proxy(proxy);
 
-        let outcome = solver
-            .solve(request)
-            .await
-            .map_err(|err| CloudScraperError::Aborted(format!("browser fallback: {err}")))?;
+        let outcome = solver.solve(request).await?;
 
         for cookie in &outcome.cookies {
             if let Some(reference) = cookie.reference_url() {
@@ -845,7 +932,7 @@ impl CloudScraper {
             outcome.has_clearance()
         );
 
-        Ok(())
+        Ok(outcome)
     }
 
     async fn handle_submission(

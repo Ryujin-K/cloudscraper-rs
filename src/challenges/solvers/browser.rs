@@ -151,16 +151,20 @@ pub trait BrowserChallengeSolver: Send + Sync {
 }
 
 /// Body markers that indicate a Cloudflare interstitial is still being shown.
-/// Used to decide whether the browser has cleared the challenge yet.
-#[cfg(any(feature = "browser", test))]
-fn still_challenged(body: &str) -> bool {
+/// Used to decide whether the browser has cleared the challenge yet, and
+/// whether a browser-rendered page is safe to hand back to the caller.
+///
+/// The markers are specific to the interstitial on purpose: cleared pages on
+/// Cloudflare-protected sites routinely embed
+/// `/cdn-cgi/challenge-platform/scripts/jsd/main.js` (JS detections) or a
+/// Turnstile widget in a form, so a bare `challenge-platform` or
+/// `cf-turnstile` match would keep the browser waiting until the timeout.
+pub(crate) fn still_challenged(body: &str) -> bool {
     let lower = body.to_ascii_lowercase();
     const MARKERS: &[&str] = &[
-        "just a moment",
-        "challenge-platform",
+        "<title>just a moment",
         "_cf_chl_opt",
-        "cf_chl_opt",
-        "cf-turnstile",
+        "/orchestrate/",
         "challenge-running",
     ];
     MARKERS.iter().any(|m| lower.contains(m))
@@ -335,8 +339,22 @@ mod tests {
     #[test]
     fn still_challenged_detects_interstitial() {
         assert!(still_challenged("<title>Just a moment...</title>"));
-        assert!(still_challenged("loading /cdn-cgi/challenge-platform/ ..."));
+        assert!(still_challenged(
+            "a.src='/cdn-cgi/challenge-platform/h/g/orchestrate/chl_page/v1?ray=abc'"
+        ));
+        assert!(still_challenged("window._cf_chl_opt = {cType:'managed'}"));
         assert!(!still_challenged("<html><body>real content</body></html>"));
+    }
+
+    #[test]
+    fn still_challenged_ignores_markers_present_on_cleared_pages() {
+        // Cloudflare injects the JS-detections beacon into ordinary pages, and
+        // sites may embed a Turnstile widget in their own forms.
+        let cleared = r#"<html><head><title>Chapter 1 | FanFiction</title></head><body>
+            <form><div class="cf-turnstile" data-sitekey="x"></div></form>
+            <script>a.src='/cdn-cgi/challenge-platform/scripts/jsd/main.js';</script>
+            </body></html>"#;
+        assert!(!still_challenged(cleared));
     }
 
     #[test]
